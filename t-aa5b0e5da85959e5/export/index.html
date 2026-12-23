@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>匯出遊玩紀錄</title>
+  <style>
+    body { margin: 0 auto; max-width: 560px; padding: 24px; background: #120c10; color: #f3e9d8; font: 18px/1.6 system-ui, "Microsoft JhengHei", "PingFang TC", sans-serif; }
+    h1 { font-size: 24px; }
+    button { font: inherit; width: 100%; padding: 12px; border: 0; border-radius: 6px; background: #d9a84e; color: #120c10; }
+    button:disabled { opacity: .4; }
+    textarea { box-sizing: border-box; width: 100%; height: 160px; margin-top: 16px; background: #1e1519; color: #f3e9d8; border: 1px solid #6b5a4a; font: 13px/1.4 monospace; }
+  </style>
+</head>
+<body>
+  <h1>匯出遊玩紀錄</h1>
+  <div id="summary">讀取中…</div>
+  <p><button id="copy" disabled>複製遊玩紀錄</button></p>
+  <textarea id="out" readonly></textarea>
+  <script>
+    // 讀 Unity 網頁版的 PlayerPrefs（IndexedDB「/idbfs」，同網域的公開版與測試版都在裡面）。只讀不寫，資料不會傳出去。
+    var PREFIX = "ReelDungeon.";
+    var summary = document.getElementById("summary"), out = document.getElementById("out"), copy = document.getElementById("copy");
+
+    // PlayerPrefs 檔：16 位元組檔頭，之後每筆是 鍵長(1)、鍵、型別(1)、值。
+    // 型別 0xFE 整數、0xFD 浮點、0x80 長字串（4 位元組長度），小於 0x80 是短字串的長度。
+    function parsePrefs(bytes) {
+      var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), text = new TextDecoder(), prefs = {}, i = 16;
+      function str(n) { var s = text.decode(bytes.subarray(i, i + n)); i += n; return s; }
+      while (i < bytes.length) {
+        var key = str(bytes[i++]), type = bytes[i++];
+        if (type === 0xFE) { prefs[key] = view.getInt32(i, true); i += 4; }
+        else if (type === 0xFD) { prefs[key] = view.getFloat32(i, true); i += 4; }
+        else if (type === 0x80) { var n = view.getUint32(i, true); i += 4; prefs[key] = str(n); }
+        else if (type < 0x80) prefs[key] = str(type);
+        else throw new Error("不認得的型別 " + type);
+      }
+      return prefs;
+    }
+
+    function show(files) {
+      var saves = [], errors = [];
+      files.forEach(function (file) {
+        try {
+          var prefs = parsePrefs(file.bytes), save = { slot: file.path, time: file.time };
+          ["Ghosts", "Run", "LastDeck", "BestKills"].forEach(function (name) {
+            var value = prefs[PREFIX + name];
+            if (value === undefined || value === "") return;
+            save[name] = typeof value === "string" && value[0] === "{" ? JSON.parse(value) : value;
+          });
+          if (Object.keys(prefs).some(function (k) { return k.indexOf(PREFIX) === 0; })) saves.push(save);
+        } catch (e) { errors.push(file.path + "：" + e.message); }
+      });
+      if (!saves.length) {
+        summary.textContent = errors.length ? "讀取失敗：" + errors.join("；") : "這個瀏覽器裡沒有轉輪地城的紀錄。請用平常玩的同一個瀏覽器開這一頁。";
+        return;
+      }
+      summary.textContent = "";
+      saves.forEach(function (save, i) {
+        var ghosts = (save.Ghosts && save.Ghosts.Ghosts) || [], line = document.createElement("div");
+        line.textContent = "存檔 " + (i + 1) + "：最高打倒 " + (save.BestKills || 0) + " 隻，鬼影 " + ghosts.length + " 筆" +
+          (ghosts.length ? "（倒下時打倒 " + ghosts.map(function (g) { return g.Kills; }).join("、") + " 隻）" : "") +
+          (save.Run ? "，進行中的冒險打倒 " + save.Run.Kills + " 隻" : "");
+        summary.appendChild(line);
+      });
+      out.value = JSON.stringify({ saves: saves, errors: errors });
+      copy.disabled = false;
+    }
+
+    copy.onclick = function () {
+      function done() { copy.textContent = "已複製"; }
+      function fallback() { out.focus(); out.select(); if (document.execCommand("copy")) done(); else copy.textContent = "請長按下面的文字，全選後複製"; }
+      if (navigator.clipboard) navigator.clipboard.writeText(out.value).then(done, fallback); else fallback();
+    };
+
+    var request = indexedDB.open("/idbfs"), missing = false;
+    // 還沒玩過：取消建立，不要留下空的資料庫害遊戲存不了檔
+    request.onupgradeneeded = function () { missing = true; request.transaction.abort(); };
+    request.onerror = function (e) { e.preventDefault(); if (missing) show([]); else summary.textContent = "讀取失敗：" + request.error; };
+    request.onsuccess = function () {
+      var db = request.result, files = [];
+      if (!db.objectStoreNames.contains("FILE_DATA")) { db.close(); show([]); return; }
+      var cursor = db.transaction("FILE_DATA", "readonly").objectStore("FILE_DATA").openCursor();
+      cursor.onerror = function () { summary.textContent = "讀取失敗：" + cursor.error; };
+      cursor.onsuccess = function () {
+        var c = cursor.result;
+        if (!c) { db.close(); show(files); return; }
+        if (/\/PlayerPrefs$/.test(c.key) && c.value.contents) files.push({ path: c.key, time: c.value.timestamp, bytes: new Uint8Array(c.value.contents) });
+        c.continue();
+      };
+    };
+  </script>
+</body>
+</html>
